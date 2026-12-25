@@ -163,3 +163,31 @@ Minimum 10 caractères, et différent de l'ancien.
 - **Les mots de passe restent dans l'historique git.** Ils ont été supprimés
   du code, mais restent visibles dans les anciens commits du dépôt public.
   C'est pour cela que l'étape 5 (changer les mots de passe) est obligatoire.
+
+---
+
+## 5. Mise à jour du 25 décembre — contrainte réelle du projet
+
+Le projet `buoyant-tangent-g7dgj` est un projet **Google Cloud Starter Tier**
+(géré par Google, créé par AI Studio). Conséquences vérifiées :
+
+- On ne peut pas y ajouter de variables d'environnement au service Cloud Run :
+  l'ancienne source du service a été supprimée du bucket, et toute mise à jour
+  du service est refusée (`No object found in the specified source location`).
+- On ne peut pas y activer Cloud Build, ni écrire dans le bucket de sources, ni
+  créer de compte de service : seul AI Studio peut publier une nouvelle version.
+  La publication se fait donc depuis l'application AI Studio (Build → Publier),
+  après avoir récupéré la branche depuis GitHub.
+
+En conséquence, `AUTH_SECRET` n'est pas obligatoire pour démarrer : au démarrage
+le serveur prend, dans cet ordre,
+
+1. `AUTH_SECRET` (ou `SESSION_SECRET`) s'il est présent et assez long ;
+2. sinon un secret stable stocké dans Firestore, document `config/authSecret`,
+   créé au premier démarrage (le SDK Admin ignore les règles, la collection
+   reste donc inaccessible depuis un navigateur) ;
+3. sinon un secret aléatoire (les sessions ne survivent pas au redémarrage).
+
+Les jetons restent signés dans tous les cas : l'ancien jeton `base64` falsifiable
+ne revient pas. Dès que la variable `AUTH_SECRET` pourra être ajoutée au service
+(projet Cloud payant), elle reprendra la priorité automatiquement.

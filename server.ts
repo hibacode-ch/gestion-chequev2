@@ -9,6 +9,7 @@ import { createServer as createViteServer } from 'vite';
 import {
   initFirebaseDatabase,
   verifyDatabaseAccess,
+  getOrCreateStoredAuthSecret,
   checkPassword,
   checkPasswordPolicy,
   hashPassword,
@@ -64,24 +65,48 @@ interface AuthenticatedRequest extends Request {
 const LEGACY_SESSION_SECRET = 'chez-sahraoui-secret-2026';
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 h
 
-function resolveAuthSecret(): string {
-  const secret = process.env.AUTH_SECRET || process.env.SESSION_SECRET || '';
-  const isProd = process.env.NODE_ENV === 'production';
-  if (!secret || secret === LEGACY_SESSION_SECRET || secret.length < 32) {
-    if (isProd) {
-      throw new Error(
-        'AUTH_SECRET manquant, trop court (< 32 caractères) ou égal à l’ancienne valeur par ' +
-        'défaut. Générez-en un avec `openssl rand -hex 32` et définissez-le dans les ' +
-        'variables d’environnement avant de démarrer en production.'
-      );
-    }
-    console.warn('[sécurité] AUTH_SECRET absent : secret aléatoire temporaire (développement seulement).');
-    return crypto.randomBytes(32).toString('hex');
-  }
-  return secret;
+// Le secret est résolu au démarrage (voir startServer), dans cet ordre :
+//   1. variable d'environnement AUTH_SECRET (ou SESSION_SECRET) si elle est
+//      assez longue ;
+//   2. sinon un secret stable conservé dans Firestore (collection `config`),
+//      créé au premier démarrage. Nécessaire sur Google Cloud Starter Tier, qui
+//      ne permet pas d'ajouter des variables d'environnement au service ;
+//   3. sinon un secret aléatoire : les sessions ne survivent alors pas à un
+//      redémarrage, mais les jetons restent infalsifiables.
+// Dans tous les cas, le serveur ne démarre plus avec l'ancien secret par défaut.
+let AUTH_SECRET = '';
+
+function validSecret(secret: string): boolean {
+  return !!secret && secret.length >= 32 && secret !== LEGACY_SESSION_SECRET;
 }
 
-const AUTH_SECRET = resolveAuthSecret();
+async function loadAuthSecret(): Promise<string> {
+  const fromEnv = process.env.AUTH_SECRET || process.env.SESSION_SECRET || '';
+  if (validSecret(fromEnv)) return fromEnv;
+  if (fromEnv) {
+    console.warn(
+      '[sécurité] AUTH_SECRET ignoré : trop court (< 32 caractères) ou égal à l’ancienne valeur par défaut.'
+    );
+  }
+  try {
+    const stored = await getOrCreateStoredAuthSecret();
+    if (stored && validSecret(stored)) {
+      console.log('[sécurité] Secret de signature chargé depuis Firestore.');
+      return stored;
+    }
+  } catch (err) {
+    console.warn('[sécurité] Lecture du secret dans Firestore impossible :', (err as Error)?.message || err);
+  }
+  console.warn(
+    '[sécurité] Secret de signature aléatoire : les sessions seront perdues à chaque redémarrage.'
+  );
+  return crypto.randomBytes(32).toString('hex');
+}
+
+function requireAuthSecret(): string {
+  if (!AUTH_SECRET) throw new Error('Secret de signature non initialisé.');
+  return AUTH_SECRET;
+}
 
 function safeOrigin(url: string): string | null {
   try {
@@ -117,7 +142,7 @@ function signToken(user: User): string {
     exp: Date.now() + TOKEN_TTL_MS
   };
   const body = toBase64Url(JSON.stringify(payload));
-  const signature = toBase64Url(crypto.createHmac('sha256', AUTH_SECRET).update(body).digest());
+  const signature = toBase64Url(crypto.createHmac('sha256', requireAuthSecret()).update(body).digest());
   return `${body}.${signature}`;
 }
 
@@ -125,7 +150,7 @@ function verifyToken(token: string): TokenPayload | null {
   const parts = token.split('.');
   if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
   const [body, signature] = parts;
-  const expected = toBase64Url(crypto.createHmac('sha256', AUTH_SECRET).update(body).digest());
+  const expected = toBase64Url(crypto.createHmac('sha256', requireAuthSecret()).update(body).digest());
   const givenBuf = Buffer.from(signature, 'utf8');
   const expectedBuf = Buffer.from(expected, 'utf8');
   if (givenBuf.length !== expectedBuf.length) return null;
@@ -198,6 +223,7 @@ async function startServer() {
   console.log('🚀 Démarrage de Chez Sahraoui & Synchronisation Firebase Firestore...');
   await initFirebaseDatabase();
   await verifyDatabaseAccess();
+  AUTH_SECRET = await loadAuthSecret();
 
   const app = express();
   const PORT = 3000;

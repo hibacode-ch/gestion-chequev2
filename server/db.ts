@@ -12,6 +12,7 @@ import { initializeApp, getApps, applicationDefault, App } from 'firebase-admin/
 import { getFirestore, Firestore } from 'firebase-admin/firestore';
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import { User, Cheque, Fournisseur, Budget, AuditLogItem, NotificationItem } from '../src/types';
 
@@ -32,6 +33,24 @@ function getDb(): Firestore {
     db = getFirestore(app, config.firestoreDatabaseId);
   }
   return db;
+}
+
+// Secret de signature des jetons, conservé dans Firestore quand aucune
+// variable d'environnement AUTH_SECRET n'est définie. C'est le cas sur Google
+// Cloud Starter Tier, qui ne permet pas d'ajouter des variables au service :
+// le secret est alors créé une fois au premier démarrage et relu ensuite, ce
+// qui garde les sessions valables après un redémarrage.
+// Le SDK Admin ignore les règles Firestore, donc la collection `config` reste
+// inaccessible depuis un navigateur.
+export async function getOrCreateStoredAuthSecret(): Promise<string | null> {
+  const firestore = getDb();
+  const ref = firestore.collection('config').doc('authSecret');
+  const snap = await ref.get();
+  const existing = snap.exists ? (snap.data() as { value?: unknown })?.value : null;
+  if (typeof existing === 'string' && existing.length >= 32) return existing;
+  const created = crypto.randomBytes(32).toString('hex');
+  await ref.set({ value: created, createdAt: new Date().toISOString() }, { merge: true });
+  return created;
 }
 
 export async function hashPassword(password: string): Promise<string> {
