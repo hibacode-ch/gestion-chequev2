@@ -1,0 +1,6 @@
+{
+  "firestore": {
+    "database": "ai-studio-gestionchezsahra-ab36a364-f716-4f7d-8153-faf7952e9495",
+    "rules": "firestore.rules"
+  }
+}

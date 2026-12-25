@@ -49,14 +49,6 @@
         <div class="form-group"><label>Password</label><input type="password" id="password" required></div>
         <button type="submit" class="btn">Se connecter</button>
       </form>
-      <div style="margin-top:15px; padding-top:12px; border-top:1px solid #eee; font-size:12px;">
-        <p style="color:#666; margin-bottom:8px; font-weight:600;">Accès rapide :</p>
-        <div style="display:flex; flex-direction:column; gap:6px;">
-          <button type="button" onclick="fillLogin('gerant3', 'hiba1122.33')" style="padding:6px; border:1px solid #ddd; background:#e0f2fe; border-radius:4px; font-size:11px; text-align:left; cursor:pointer;">👑 <strong>Hiba (Admin)</strong></button>
-          <button type="button" onclick="fillLogin('gerant1', 'brahim1122.33')" style="padding:6px; border:1px solid #ddd; background:#f3e8ff; border-radius:4px; font-size:11px; text-align:left; cursor:pointer;">💼 <strong>Brahim (Gérant)</strong></button>
-          <button type="button" onclick="fillLogin('gerant2', 'anas1122.33')" style="padding:6px; border:1px solid #ddd; background:#f3e8ff; border-radius:4px; font-size:11px; text-align:left; cursor:pointer;">💼 <strong>Anas (Gérant)</strong></button>
-        </div>
-      </div>
       <div style="text-align:center; margin-top:12px;">
         <a href="/" style="color:#2a5298; font-size:12px; text-decoration:none;">🖥️ Version Bureau (Desktop)</a>
       </div>
@@ -99,6 +91,15 @@
 
   <script>
     const API_URL = '/api';
+
+    // Échappement systématique de tout ce qui vient de la base avant de
+    // l'insérer dans la page (une notification contient des noms saisis par
+    // d'autres personnes ; sans échappement, du code pourrait y être glissé).
+    function esc(value) {
+      return String(value === null || value === undefined ? '' : value).replace(/[&<>"']/g, function (c) {
+        return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+      });
+    }
     const originalFetch = window.fetch;
     window.fetch = function(url, options = {}) {
       const token = localStorage.getItem('cs_token');
@@ -112,12 +113,6 @@
       }
       return originalFetch(url, opts);
     };
-
-    function fillLogin(u, p) {
-      document.getElementById('username').value = u;
-      document.getElementById('password').value = p;
-      document.getElementById('loginForm').dispatchEvent(new Event('submit', { cancelable: true }));
-    }
 
     let currentUser = null;
     let userRole = null;
@@ -173,13 +168,13 @@
       const budget = await budgetRes.json();
       const budgetCard = document.getElementById('budgetCard');
       budgetCard.className = `card budget-card ${budget.status}`;
-      document.getElementById('budgetValue').innerHTML = `${budget.spent.toFixed(0)} / ${budget.maxAmount.toFixed(0)} DH<br><small>${budget.percentage.toFixed(1)}%</small>`;
+      document.getElementById('budgetValue').innerHTML = `${Number(budget.spent).toFixed(0)} / ${Number(budget.maxAmount).toFixed(0)} DH<br><small>${Number(budget.percentage).toFixed(1)}%</small>`;
       
       const notifRes = await fetch(`${API_URL}/notifications`);
       const notifications = await notifRes.json();
       document.getElementById('notifications').innerHTML = notifications.slice(0, 10).map(n => `
         <div class="notification ${n.type} ${n.urgent ? 'urgent' : ''}">
-          <strong>${n.message}</strong><br><small>${new Date(n.date).toLocaleString('fr-FR')}</small>
+          <strong>${esc(n.message)}</strong><br><small>${esc(new Date(n.date).toLocaleString('fr-FR'))}</small>
         </div>
       `).join('') || '<p style="color:#999;text-align:center">Aucune notification</p>';
       
@@ -187,12 +182,12 @@
       const cheques = await chequesRes.json();
       document.getElementById('cheques').innerHTML = cheques.slice(0, 10).map(c => `
         <div class="cheque-item">
-          <strong>#${c.numero}</strong> - ${c.fournisseur ? c.fournisseur.nom : '-'}<br>
-          ${c.montant.toFixed(2)} DH<br>
-          <small>Échéance: ${new Date(c.datePaiement).toLocaleDateString('fr-FR')}</small><br>
-          ${c.datePaiementReel ? `<span class="date-real">✅ Payé le: ${new Date(c.datePaiementReel).toLocaleDateString('fr-FR')}</span><br>` : ''}
-          <small>Bon: ${c.bonLivraison || '-'}</small><br>
-          <span class="badge ${c.statut}">${c.statut}</span>
+          <strong>#${esc(c.numero)}</strong> - ${c.fournisseur ? esc(c.fournisseur.nom) : '-'}<br>
+          ${Number(c.montant).toFixed(2)} DH<br>
+          <small>Échéance: ${esc(new Date(c.datePaiement).toLocaleDateString('fr-FR'))}</small><br>
+          ${c.datePaiementReel ? `<span class="date-real">✅ Payé le: ${esc(new Date(c.datePaiementReel).toLocaleDateString('fr-FR'))}</span><br>` : ''}
+          <small>Bon: ${esc(c.bonLivraison || '-')}</small><br>
+          <span class="badge ${esc(c.statut)}">${esc(c.statut)}</span>
           ${userRole === 'admin' ? `
             <div style="margin-top:8px;">
               <button class="btn-action btn-edit" onclick="updateStatut(${c.id}, 'paye')">✅ Payé</button>

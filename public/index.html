@@ -86,14 +86,7 @@
         <div class="form-group"><label>Mot de passe</label><input type="password" id="password" required></div>
         <button type="submit" class="btn btn-primary" style="width:100%">Se connecter</button>
       </form>
-      <div style="margin-top:20px; padding-top:15px; border-top:1px solid #eee; font-size:13px;">
-        <p style="color:#666; margin-bottom:10px; font-weight:600;">Comptes disponibles (clic pour remplir) :</p>
-        <div style="display:flex; flex-direction:column; gap:8px;">
-          <button type="button" onclick="fillLogin('gerant3', 'hiba1122.33')" class="btn btn-sm" style="background:#e0f2fe; color:#0369a1; text-align:left; font-size:12px;">👑 <strong>المديرة (Hiba)</strong> — Admin (gerant3)</button>
-          <button type="button" onclick="fillLogin('gerant1', 'brahim1122.33')" class="btn btn-sm" style="background:#f3e8ff; color:#6b21a8; text-align:left; font-size:12px;">💼 <strong>المسير 1 (Brahim)</strong> — Gérant (gerant1)</button>
-          <button type="button" onclick="fillLogin('gerant2', 'anas1122.33')" class="btn btn-sm" style="background:#f3e8ff; color:#6b21a8; text-align:left; font-size:12px;">💼 <strong>المسير 2 (Anas)</strong> — Gérant (gerant2)</button>
-        </div>
-      </div>
+      <p style="margin-top:20px; padding-top:15px; border-top:1px solid #eee; font-size:12px; color:#888; text-align:center;">Accès réservé aux personnes autorisées par la direction.</p>
     </div>
   </div>
 
@@ -341,12 +334,6 @@
       }
       return originalFetch(url, opts);
     };
-
-    function fillLogin(u, p) {
-      document.getElementById('username').value = u;
-      document.getElementById('password').value = p;
-      document.getElementById('loginForm').dispatchEvent(new Event('submit', { cancelable: true }));
-    }
 
     let currentUser = null;
     let userRole = null;

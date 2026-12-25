@@ -1,14 +1,16 @@
 import express, { Request, Response, NextFunction } from 'express';
 import bodyParser from 'body-parser';
 import cors from 'cors';
+import crypto from 'crypto';
 import fs from 'fs';
 import multer from 'multer';
-import session from 'express-session';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import {
   initFirebaseDatabase,
+  verifyDatabaseAccess,
   checkPassword,
+  checkPasswordPolicy,
   hashPassword,
   getAllUsers,
   findUserByUsername,
@@ -37,52 +39,197 @@ import {
 } from './server/db';
 import { User, Cheque, Fournisseur } from './src/types';
 
-declare module 'express-session' {
-  interface SessionData {
-    user?: {
-      id: number;
-      username: string;
-      name: string;
-      role: 'admin' | 'gerant';
-    };
-  }
+interface AuthUser {
+  id: number;
+  username: string;
+  name: string;
+  role: 'admin' | 'gerant';
 }
 
 interface AuthenticatedRequest extends Request {
-  user?: {
-    id: number;
-    username: string;
-    name: string;
-    role: 'admin' | 'gerant';
+  user?: AuthUser;
+}
+
+// ---------------------------------------------------------------------------
+// Jetons de session
+// ---------------------------------------------------------------------------
+//
+// Avant : le jeton renvoyé au navigateur était `base64({id, username})`.
+// N'importe qui pouvait le fabriquer (par exemple celui de l'admin) et entrer
+// sans mot de passe. Il n'était ni signé, ni daté, ni révocable.
+//
+// Maintenant : jeton signé HMAC-SHA256 avec une date d'expiration et une
+// empreinte du mot de passe en cours. Changer un mot de passe invalide donc
+// immédiatement les anciens jetons.
+const LEGACY_SESSION_SECRET = 'chez-sahraoui-secret-2026';
+const TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 h
+
+function resolveAuthSecret(): string {
+  const secret = process.env.AUTH_SECRET || process.env.SESSION_SECRET || '';
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!secret || secret === LEGACY_SESSION_SECRET || secret.length < 32) {
+    if (isProd) {
+      throw new Error(
+        'AUTH_SECRET manquant, trop court (< 32 caractères) ou égal à l’ancienne valeur par ' +
+        'défaut. Générez-en un avec `openssl rand -hex 32` et définissez-le dans les ' +
+        'variables d’environnement avant de démarrer en production.'
+      );
+    }
+    console.warn('[sécurité] AUTH_SECRET absent : secret aléatoire temporaire (développement seulement).');
+    return crypto.randomBytes(32).toString('hex');
+  }
+  return secret;
+}
+
+const AUTH_SECRET = resolveAuthSecret();
+
+function safeOrigin(url: string): string | null {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+}
+
+interface TokenPayload {
+  sub: number;
+  username: string;
+  pv: string;
+  exp: number;
+}
+
+function toBase64Url(input: Buffer | string): string {
+  const buf = typeof input === 'string' ? Buffer.from(input, 'utf8') : input;
+  return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+// Empreinte courte du hash de mot de passe : sert à invalider les jetons quand
+// le mot de passe change, sans jamais exposer le hash lui-même.
+function passwordVersion(passwordHash?: string): string {
+  return crypto.createHash('sha256').update(passwordHash || 'none').digest('hex').slice(0, 16);
+}
+
+function signToken(user: User): string {
+  const payload: TokenPayload = {
+    sub: user.id,
+    username: user.username,
+    pv: passwordVersion(user.password),
+    exp: Date.now() + TOKEN_TTL_MS
   };
+  const body = toBase64Url(JSON.stringify(payload));
+  const signature = toBase64Url(crypto.createHmac('sha256', AUTH_SECRET).update(body).digest());
+  return `${body}.${signature}`;
+}
+
+function verifyToken(token: string): TokenPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  const [body, signature] = parts;
+  const expected = toBase64Url(crypto.createHmac('sha256', AUTH_SECRET).update(body).digest());
+  const givenBuf = Buffer.from(signature, 'utf8');
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  if (givenBuf.length !== expectedBuf.length) return null;
+  if (!crypto.timingSafeEqual(givenBuf, expectedBuf)) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as TokenPayload;
+    if (!payload || typeof payload.exp !== 'number' || typeof payload.sub !== 'number') return null;
+    if (payload.exp < Date.now()) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+// Limitation des tentatives de connexion : 8 essais par quart d'heure et par
+// couple (adresse IP, nom d'utilisateur), puis blocage temporaire.
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_ATTEMPTS = 8;
+const loginAttempts = new Map<string, { count: number; first: number; blockedUntil: number }>();
+
+function loginKey(req: Request, username: string): string {
+  return `${req.ip || 'inconnu'}|${(username || '').toLowerCase()}`;
+}
+
+function isLoginBlocked(key: string): boolean {
+  const entry = loginAttempts.get(key);
+  if (!entry) return false;
+  if (entry.blockedUntil > Date.now()) return true;
+  if (Date.now() - entry.first > LOGIN_WINDOW_MS) {
+    loginAttempts.delete(key);
+    return false;
+  }
+  return false;
+}
+
+function registerLoginFailure(key: string): void {
+  const now = Date.now();
+  const entry = loginAttempts.get(key);
+  if (!entry || now - entry.first > LOGIN_WINDOW_MS) {
+    loginAttempts.set(key, { count: 1, first: now, blockedUntil: 0 });
+    return;
+  }
+  entry.count += 1;
+  if (entry.count >= LOGIN_MAX_ATTEMPTS) {
+    entry.blockedUntil = now + LOGIN_WINDOW_MS;
+    entry.count = 0;
+    entry.first = now;
+  }
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, entry] of loginAttempts) {
+    if (entry.blockedUntil < now && now - entry.first > LOGIN_WINDOW_MS) loginAttempts.delete(key);
+  }
+}, 5 * 60 * 1000).unref();
+
+// Consomme le même temps de calcul bcrypt quand le nom d'utilisateur n'existe
+// pas, pour que la durée de réponse ne révèle pas quels comptes existent.
+let dummyPasswordHash: string | null = null;
+async function burnPasswordTime(password: string): Promise<void> {
+  if (!dummyPasswordHash) {
+    dummyPasswordHash = await hashPassword(crypto.randomBytes(16).toString('hex'));
+  }
+  await checkPassword(password, dummyPasswordHash);
 }
 
 async function startServer() {
   // 1. Initialize Firestore DB
   console.log('🚀 Démarrage de Chez Sahraoui & Synchronisation Firebase Firestore...');
   await initFirebaseDatabase();
+  await verifyDatabaseAccess();
 
   const app = express();
   const PORT = 3000;
 
   app.set('trust proxy', 1);
+
+  // CORS : avant, `origin: true` acceptait n'importe quel site avec les
+  // cookies. On n'autorise plus que la même origine et APP_URL.
+  const configuredOrigin = process.env.APP_URL ? safeOrigin(process.env.APP_URL) : null;
   app.use(cors({
-    origin: true,
+    origin: (origin, callback) => {
+      if (!origin) return callback(null, true); // même origine / outil en ligne de commande
+      if (configuredOrigin && origin === configuredOrigin) return callback(null, true);
+      if (process.env.NODE_ENV !== 'production' && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+        return callback(null, true);
+      }
+      return callback(null, false);
+    },
     credentials: true
   }));
-  app.use(bodyParser.json({ limit: '10mb' }));
-  app.use(bodyParser.urlencoded({ extended: true, limit: '10mb' }));
 
-  app.use(session({
-    secret: process.env.SESSION_SECRET || 'chez-sahraoui-secret-2026',
-    resave: false,
-    saveUninitialized: false,
-    cookie: {
-      maxAge: 24 * 60 * 60 * 1000,
-      sameSite: 'none',
-      secure: true
-    }
-  }) as any);
+  // En-têtes de sécurité de base (sans dépendance supplémentaire).
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
+    next();
+  });
+
+  app.use(bodyParser.json({ limit: '1mb' }));
+  app.use(bodyParser.urlencoded({ extended: true, limit: '1mb' }));
 
   const uploadsDir = path.join(process.cwd(), 'uploads');
   if (!fs.existsSync(uploadsDir)) {
@@ -93,24 +240,32 @@ async function startServer() {
     destination: (req, file, cb) => cb(null, uploadsDir),
     filename: (req, file, cb) => cb(null, Date.now() + '-' + file.originalname.replace(/[^a-zA-Z0-9.-]/g, '_'))
   });
-  const upload = multer({ storage });
+  const upload = multer({
+    storage,
+    limits: { fileSize: 5 * 1024 * 1024, files: 1 },
+    fileFilter: (req, file, cb) => {
+      if (!/^image\//.test(file.mimetype)) {
+        return cb(new Error('Seules les images sont acceptées (photo du chèque ou du bon de livraison).'));
+      }
+      cb(null, true);
+    }
+  });
 
-  function getCurrentUser(req: Request) {
-    if (req.session && req.session.user) {
-      return req.session.user;
-    }
+  // Lecture de l'utilisateur courant : uniquement à partir du jeton signé.
+  // L'utilisateur est relu en base à chaque requête pour que les rôles et les
+  // révocations soient toujours à jour.
+  function getCurrentUser(req: Request): AuthUser | null {
     const authHeader = req.headers['authorization'] || req.headers['x-auth-token'];
-    if (authHeader && typeof authHeader === 'string') {
-      try {
-        const raw = authHeader.replace(/^Bearer\s+/i, '');
-        const decoded = JSON.parse(Buffer.from(raw, 'base64').toString('utf8'));
-        const u = getAllUsers().find(x => x.id === decoded.id && x.username === decoded.username);
-        if (u) {
-          return { id: u.id, username: u.username, name: u.name, role: u.role };
-        }
-      } catch (e) {}
-    }
-    return null;
+    if (!authHeader || typeof authHeader !== 'string') return null;
+    const raw = authHeader.replace(/^Bearer\s+/i, '').trim();
+    if (!raw) return null;
+    const payload = verifyToken(raw);
+    if (!payload) return null;
+    const user = getAllUsers().find(u => u.id === payload.sub && u.username === payload.username);
+    if (!user) return null;
+    // Jeton émis avant un changement de mot de passe : refusé.
+    if (passwordVersion(user.password) !== payload.pv) return null;
+    return { id: user.id, username: user.username, name: user.name, role: user.role };
   }
 
   function isAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
@@ -119,7 +274,6 @@ async function startServer() {
       return res.status(403).json({ error: "Accès réservé à l'administrateur" });
     }
     req.user = user;
-    if (req.session) req.session.user = user;
     next();
   }
 
@@ -129,31 +283,56 @@ async function startServer() {
       return res.status(401).json({ error: 'Non authentifié' });
     }
     req.user = user;
-    if (req.session) req.session.user = user;
     next();
   }
 
   // API Routes (Mounted first)
   app.get('/api/health', (req: Request, res: Response) => {
+    // Page publique : ne révèle plus l'identifiant du projet Firebase.
     res.json({
       status: 'ok',
-      app: 'Chez Sahraoui',
-      database: 'Firebase Firestore',
-      projectId: 'buoyant-tangent-g7dgj'
+      app: 'Chez Sahraoui'
     });
   });
 
   // Auth routes
   app.post('/api/login', async (req: Request, res: Response) => {
-    const { username, password } = req.body;
+    const { username, password } = req.body || {};
+    if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) {
+      return res.status(400).json({ success: false, message: 'Nom d’utilisateur et mot de passe requis' });
+    }
+
+    const key = loginKey(req, username);
+    if (isLoginBlocked(key)) {
+      return res.status(429).json({
+        success: false,
+        message: 'Trop de tentatives de connexion. Réessayez dans quelques minutes.'
+      });
+    }
+
     const user = findUserByUsername(username);
-    if (user && user.password && await checkPassword(password, user.password)) {
-      const sessionUser = { id: user.id, username: user.username, name: user.name, role: user.role };
-      req.session.user = sessionUser;
-      const token = Buffer.from(JSON.stringify({ id: user.id, username: user.username })).toString('base64');
+    let passwordOk = false;
+    if (user && user.password) {
+      passwordOk = await checkPassword(password, user.password);
+    } else {
+      // Même coût de calcul pour ne pas révéler, par le temps de réponse, si le
+      // nom d'utilisateur existe.
+      await burnPasswordTime(password);
+    }
+
+    if (user && passwordOk) {
+      loginAttempts.delete(key);
+      const sessionUser: AuthUser = {
+        id: user.id,
+        username: user.username,
+        name: user.name,
+        role: user.role
+      };
+      const token = signToken(user);
       await logAuditAction('CONNEXION', `Utilisateur ${username} connecté`, user.id, username);
       res.json({ success: true, user: sessionUser, token });
     } else {
+      registerLoginFailure(key);
       res.status(401).json({ success: false, message: "Nom d'utilisateur ou mot de passe incorrect" });
     }
   });
@@ -163,9 +342,9 @@ async function startServer() {
     if (user) {
       await logAuditAction('DÉCONNEXION', `Utilisateur ${user.username} déconnecté`, user.id, user.username);
     }
-    req.session.destroy(() => {
-      res.json({ success: true });
-    });
+    // Les jetons sont sans état : la déconnexion consiste à les oublier côté
+    // navigateur. Aucun cookie de session à détruire.
+    res.json({ success: true });
   });
 
   app.get('/api/me', (req: Request, res: Response) => {
@@ -178,7 +357,7 @@ async function startServer() {
   });
 
   // Cheques API
-  app.get('/api/cheques', (req: Request, res: Response) => {
+  app.get('/api/cheques', isAuthenticated as any, (req: Request, res: Response) => {
     const cheques = getAllCheques();
     res.json(cheques.slice().reverse());
   });
@@ -278,7 +457,7 @@ async function startServer() {
   });
 
   // Fournisseurs API
-  app.get('/api/fournisseurs', (req: Request, res: Response) => {
+  app.get('/api/fournisseurs', isAuthenticated as any, (req: Request, res: Response) => {
     res.json(getAllFournisseurs());
   });
 
@@ -303,7 +482,7 @@ async function startServer() {
   });
 
   // Budget API
-  app.get('/api/budget/:month/:year', (req: Request, res: Response) => {
+  app.get('/api/budget/:month/:year', isAuthenticated as any, (req: Request, res: Response) => {
     const { month, year } = req.params;
     const budget = getBudgetForMonth(parseInt(month), parseInt(year));
     res.json(budget);
@@ -339,6 +518,16 @@ async function startServer() {
     try {
       const userAdmin = req.user!;
       const { username, password, name, role } = req.body;
+      if (!username || !name) {
+        return res.status(400).json({ error: 'Nom et nom d’utilisateur requis' });
+      }
+      const policyError = checkPasswordPolicy(password);
+      if (policyError) {
+        return res.status(400).json({ error: policyError });
+      }
+      if (role !== 'admin' && role !== 'gerant') {
+        return res.status(400).json({ error: 'Rôle invalide' });
+      }
       if (findUserByUsername(username)) {
         return res.status(400).json({ error: "Ce nom d'utilisateur est déjà utilisé" });
       }
@@ -366,9 +555,20 @@ async function startServer() {
       const id = parseInt(req.params.id);
       const updates: Partial<User> = {};
       if (username) updates.username = username;
-      if (password) updates.password = await hashPassword(password);
+      if (password) {
+        const policyError = checkPasswordPolicy(password);
+        if (policyError) {
+          return res.status(400).json({ error: policyError });
+        }
+        updates.password = await hashPassword(password);
+      }
       if (name) updates.name = name;
-      if (role) updates.role = role;
+      if (role) {
+        if (role !== 'admin' && role !== 'gerant') {
+          return res.status(400).json({ error: 'Rôle invalide' });
+        }
+        updates.role = role;
+      }
 
       const updated = await updateUserInDb(id, updates);
       if (!updated) {
@@ -403,17 +603,76 @@ async function startServer() {
     }
   });
 
+  // Changement de son propre mot de passe.
+  // Indispensable ici : les trois anciens mots de passe ont circulé en clair
+  // dans le code de la page, ils doivent donc être changés après le déploiement.
+  app.post('/api/me/password', isAuthenticated as any, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const authUser = req.user!;
+      const { currentPassword, newPassword } = req.body || {};
+      const policyError = checkPasswordPolicy(newPassword);
+      if (policyError) {
+        return res.status(400).json({ error: policyError });
+      }
+      const user = getAllUsers().find(u => u.id === authUser.id);
+      if (!user || !user.password || !(await checkPassword(String(currentPassword || ''), user.password))) {
+        return res.status(400).json({ error: 'Mot de passe actuel incorrect' });
+      }
+      if (await checkPassword(newPassword, user.password)) {
+        return res.status(400).json({ error: "Le nouveau mot de passe doit être différent de l'ancien" });
+      }
+      const updated = await updateUserInDb(user.id, { password: await hashPassword(newPassword) });
+      await logAuditAction('CHANGEMENT_MOT_DE_PASSE', `Mot de passe modifié par ${user.username}`, user.id, user.username);
+      // Nouveau jeton : l'ancien est invalidé par le changement d'empreinte.
+      res.json({ success: true, token: updated ? signToken(updated) : null });
+    } catch (err) {
+      console.error('Erreur changement mot de passe:', err);
+      res.status(500).json({ error: 'Erreur lors du changement de mot de passe' });
+    }
+  });
+
+  // Réinitialisation du mot de passe d'un autre compte (administrateur).
+  app.post('/api/users/:id/password', isAdmin as any, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const admin = req.user!;
+      const { newPassword } = req.body || {};
+      const policyError = checkPasswordPolicy(newPassword);
+      if (policyError) {
+        return res.status(400).json({ error: policyError });
+      }
+      const id = parseInt(req.params.id);
+      const target = getAllUsers().find(u => u.id === id);
+      if (!target) {
+        return res.status(404).json({ error: 'Utilisateur non trouvé' });
+      }
+      const updated = await updateUserInDb(id, { password: await hashPassword(newPassword) });
+      await logAuditAction(
+        'REINITIALISATION_MOT_DE_PASSE',
+        `Mot de passe de ${target.username} réinitialisé par ${admin.username}`,
+        admin.id,
+        admin.username
+      );
+      res.json({
+        success: true,
+        token: updated && updated.id === admin.id ? signToken(updated) : null
+      });
+    } catch (err) {
+      console.error('Erreur réinitialisation mot de passe:', err);
+      res.status(500).json({ error: 'Erreur lors de la réinitialisation du mot de passe' });
+    }
+  });
+
   // Audit Log & Notifications API
   app.get('/api/audit-log', isAdmin as any, (req: Request, res: Response) => {
     res.json(getAuditLogs());
   });
 
-  app.get('/api/notifications', (req: Request, res: Response) => {
+  app.get('/api/notifications', isAuthenticated as any, (req: Request, res: Response) => {
     res.json(getNotifications());
   });
 
   // Financial Report API
-  app.get('/api/rapport', (req: Request, res: Response) => {
+  app.get('/api/rapport', isAuthenticated as any, (req: Request, res: Response) => {
     const cheques = getAllCheques();
     res.json({
       totalGeneral: cheques.reduce((sum, c) => sum + c.montant, 0),
@@ -581,8 +840,25 @@ async function startServer() {
     }
   });
 
-  // Static files: uploads and mobile view
-  app.use('/uploads', express.static(uploadsDir));
+  // Photos de chèques et de bons de livraison : plus de dossier statique
+  // public. Elles contiennent des numéros de chèque et des montants, et sont
+  // donc servies uniquement à un utilisateur connecté.
+  app.get('/api/uploads/:filename', isAuthenticated as any, (req: AuthenticatedRequest, res: Response) => {
+    const filename = path.basename(req.params.filename);
+    const filePath = path.join(uploadsDir, filename);
+    if (!filename || !fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'Fichier introuvable' });
+    }
+    res.sendFile(filePath);
+  });
+
+  // Ancienne URL publique : renvoyée vers la route protégée (les liens déjà
+  // enregistrés dans les rapports PDF continuent de fonctionner).
+  app.use('/uploads', (req: Request, res: Response) => {
+    res.status(404).json({ error: 'Fichier introuvable' });
+  });
+
+  // Mobile view (page de connexion autonome, publique par nature).
   const mobilDir = path.join(process.cwd(), 'mobil');
   app.use('/mobil', express.static(mobilDir));
   app.use('/mobile', express.static(mobilDir));

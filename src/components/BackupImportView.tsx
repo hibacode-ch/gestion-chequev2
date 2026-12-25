@@ -8,7 +8,7 @@ import {
   uploadAndRestoreBackup,
   importChequesBulk,
   importFournisseursBulk,
-  getBackupDownloadUrl
+  downloadBackupFile
 } from '../api';
 import { exportRapportPDF, exportChequesListPDF } from '../utils/pdfExport';
 import {
@@ -463,14 +463,21 @@ export const BackupImportView: React.FC<BackupImportViewProps> = ({
                   Sauvegarder Maintenant
                 </button>
 
-                <a
-                  href={getBackupDownloadUrl()}
-                  download
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={async () => {
+                    try {
+                      await downloadBackupFile();
+                    } catch (err) {
+                      alert('Téléchargement impossible.');
+                    }
+                  }}
                   className="px-4 py-2.5 bg-blue-600/80 hover:bg-blue-600 text-white font-bold text-xs rounded-xl border border-blue-400/40 transition flex items-center justify-center gap-2 grow sm:grow-0"
                 >
                   <Download className="w-4 h-4" />
                   Télécharger (.JSON)
-                </a>
+                </button>
               </div>
             </div>
           </div>

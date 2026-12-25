@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { User, Cheque, Fournisseur, Budget, NotificationItem } from './types';
-import { checkCurrentAuth, fetchCheques, fetchFournisseurs, fetchBudget, fetchNotifications, logoutUser } from './api';
+import { checkCurrentAuth, fetchCheques, fetchFournisseurs, fetchBudget, fetchNotifications, logoutUser, onUnauthorized } from './api';
 import { LoginModal } from './components/LoginModal';
 import { Header } from './components/Header';
 import { BudgetSummary } from './components/BudgetSummary';
@@ -32,6 +32,17 @@ export default function App() {
     checkCurrentAuth().then(user => {
       setCurrentUser(user);
       setLoadingAuth(false);
+    });
+  }, []);
+
+  // Jeton expiré ou révoqué : on revient proprement à l'écran de connexion.
+  useEffect(() => {
+    return onUnauthorized(() => {
+      setCurrentUser(null);
+      setCheques([]);
+      setFournisseurs([]);
+      setBudget(null);
+      setNotifications([]);
     });
   }, []);
 

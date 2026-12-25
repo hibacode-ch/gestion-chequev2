@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Cheque, Fournisseur } from '../types';
 import { Search, Plus, CheckCircle, XCircle, Clock, Trash2, Eye, FileText, Image as ImageIcon, Download } from 'lucide-react';
-import { updateChequeStatus, deleteCheque } from '../api';
+import { updateChequeStatus, deleteCheque, fetchChequePhotoUrl } from '../api';
 import { exportChequesListPDF, exportChequeReceiptPDF } from '../utils/pdfExport';
 
 interface ChequeListProps {
@@ -25,6 +25,35 @@ export const ChequeList: React.FC<ChequeListProps> = ({
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [supplierFilter, setSupplierFilter] = useState<string>('all');
   const [selectedPhoto, setSelectedPhoto] = useState<string | null>(null);
+  const [photoUrl, setPhotoUrl] = useState<string | null>(null);
+  const [photoError, setPhotoError] = useState(false);
+
+  // Charge la photo avec le jeton d'authentification et libère l'URL locale
+  // quand la fenêtre se ferme.
+  useEffect(() => {
+    let objectUrl: string | null = null;
+    let cancelled = false;
+    setPhotoUrl(null);
+    setPhotoError(false);
+    if (selectedPhoto) {
+      fetchChequePhotoUrl(selectedPhoto)
+        .then(url => {
+          if (cancelled) {
+            URL.revokeObjectURL(url);
+            return;
+          }
+          objectUrl = url;
+          setPhotoUrl(url);
+        })
+        .catch(() => {
+          if (!cancelled) setPhotoError(true);
+        });
+    }
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [selectedPhoto]);
   const [payingChequeId, setPayingChequeId] = useState<number | null>(null);
   const [effectiveDate, setEffectiveDate] = useState<string>(new Date().toISOString().split('T')[0]);
 
@@ -259,7 +288,7 @@ export const ChequeList: React.FC<ChequeListProps> = ({
                         {cheque.photo ? (
                           <button
                             type="button"
-                            onClick={() => setSelectedPhoto(`/uploads/${cheque.photo}`)}
+                            onClick={() => setSelectedPhoto(cheque.photo)}
                             className="inline-flex items-center gap-1 text-[11px] text-blue-600 hover:text-blue-800 font-medium bg-blue-50 px-2 py-1 rounded-lg border border-blue-200 transition"
                           >
                             <ImageIcon className="w-3.5 h-3.5" />
@@ -358,7 +387,8 @@ export const ChequeList: React.FC<ChequeListProps> = ({
         </div>
       )}
 
-      {/* Photo Preview Modal */}
+      {/* Photo Preview Modal — l'image est récupérée avec le jeton puis
+          affichée depuis une URL locale, jamais depuis une URL publique. */}
       {selectedPhoto && (
         <div
           id="photoPreviewModal"
@@ -366,11 +396,17 @@ export const ChequeList: React.FC<ChequeListProps> = ({
           onClick={() => setSelectedPhoto(null)}
         >
           <div className="max-w-3xl max-h-[90vh] bg-white p-2 rounded-2xl shadow-2xl overflow-hidden" onClick={e => e.stopPropagation()}>
-            <img
-              src={selectedPhoto}
-              alt="Justificatif de chèque"
-              className="w-full h-auto max-h-[80vh] object-contain rounded-xl"
-            />
+            {photoUrl ? (
+              <img
+                src={photoUrl}
+                alt="Justificatif de chèque"
+                className="w-full h-auto max-h-[80vh] object-contain rounded-xl"
+              />
+            ) : (
+              <div className="p-10 text-sm text-slate-500">
+                {photoError ? 'Photo indisponible.' : 'Chargement de la photo...'}
+              </div>
+            )}
             <div className="p-3 text-right">
               <button
                 type="button"

@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { loginUser } from '../api';
 import { User } from '../types';
-import { Shield, Briefcase, Lock, User as UserIcon, Database } from 'lucide-react';
+import { Shield, Lock, User as UserIcon, Database } from 'lucide-react';
 
 interface LoginModalProps {
   onLoginSuccess: (user: User) => void;
@@ -30,16 +30,6 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onLoginSuccess }) => {
     } finally {
       setLoading(false);
     }
-  };
-
-  const handleQuickLogin = (u: string, p: string) => {
-    setUsername(u);
-    setPassword(p);
-    loginUser(u, p).then(res => {
-      if (res.success && res.user) {
-        onLoginSuccess(res.user);
-      }
-    });
   };
 
   return (
@@ -77,7 +67,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onLoginSuccess }) => {
                 type="text"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="Ex: gerant3"
+                placeholder="Votre nom d'utilisateur"
                 className="w-full pl-10 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-slate-900 text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                 required
               />
@@ -114,60 +104,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onLoginSuccess }) => {
           </button>
         </form>
 
-        <div className="mt-8 pt-6 border-t border-slate-100">
-          <p className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-3 text-center">
-            Comptes d'accès rapide (cliquer pour se connecter)
-          </p>
-          <div className="space-y-2">
-            <button
-              id="quickLoginHiba"
-              type="button"
-              onClick={() => handleQuickLogin('gerant3', 'hiba1122.33')}
-              className="w-full p-2.5 text-left bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-xl text-xs flex items-center justify-between text-sky-900 transition"
-            >
-              <div className="flex items-center gap-2">
-                <span className="text-base">👑</span>
-                <div>
-                  <span className="font-bold">المديرة (Hiba)</span>
-                  <span className="text-sky-600 ml-1.5">gerant3</span>
-                </div>
-              </div>
-              <span className="px-2 py-0.5 bg-sky-200 text-sky-800 text-[10px] font-bold rounded-full">Admin</span>
-            </button>
-
-            <button
-              id="quickLoginBrahim"
-              type="button"
-              onClick={() => handleQuickLogin('gerant1', 'brahim1122.33')}
-              className="w-full p-2.5 text-left bg-purple-50 hover:bg-purple-100 border border-purple-200 rounded-xl text-xs flex items-center justify-between text-purple-900 transition"
-            >
-              <div className="flex items-center gap-2">
-                <Briefcase className="w-4 h-4 text-purple-600" />
-                <div>
-                  <span className="font-bold">المسير 1 (Brahim)</span>
-                  <span className="text-purple-600 ml-1.5">gerant1</span>
-                </div>
-              </div>
-              <span className="px-2 py-0.5 bg-purple-200 text-purple-800 text-[10px] font-bold rounded-full">Gérant</span>
-            </button>
-
-            <button
-              id="quickLoginAnas"
-              type="button"
-              onClick={() => handleQuickLogin('gerant2', 'anas1122.33')}
-              className="w-full p-2.5 text-left bg-purple-50 hover:bg-purple-100 border border-purple-200 rounded-xl text-xs flex items-center justify-between text-purple-900 transition"
-            >
-              <div className="flex items-center gap-2">
-                <Briefcase className="w-4 h-4 text-purple-600" />
-                <div>
-                  <span className="font-bold">المسير 2 (Anas)</span>
-                  <span className="text-purple-600 ml-1.5">gerant2</span>
-                </div>
-              </div>
-              <span className="px-2 py-0.5 bg-purple-200 text-purple-800 text-[10px] font-bold rounded-full">Gérant</span>
-            </button>
-          </div>
-        </div>
+        <p className="mt-8 pt-6 border-t border-slate-100 text-[11px] leading-relaxed text-slate-400 text-center">
+          Accès réservé aux personnes autorisées par la direction.
+          Mot de passe oublié : demandez à l'administratrice de le réinitialiser.
+        </p>
       </div>
     </div>
   );

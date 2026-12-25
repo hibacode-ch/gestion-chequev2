@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { User, AuditLogItem } from '../types';
 import { fetchUsers, createUser, deleteUser, fetchAuditLogs } from '../api';
-import { UserPlus, Trash2, Shield, User as UserIcon, Activity, Key } from 'lucide-react';
+import { UserPlus, Trash2, Activity, KeyRound } from 'lucide-react';
+import { ChangePasswordModal } from './ChangePasswordModal';
 
 interface AdminUsersViewProps {
   currentUser: User;
@@ -17,6 +18,7 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ currentUser }) =
   const [role, setRole] = useState<'admin' | 'gerant'>('gerant');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [passwordTarget, setPasswordTarget] = useState<User | null>(null);
 
   useEffect(() => {
     loadData();
@@ -106,15 +108,24 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ currentUser }) =
                 </div>
               </div>
 
-              {u.id !== currentUser.id && (
+              <div className="flex items-center gap-1">
                 <button
-                  onClick={() => handleDelete(u.id)}
-                  className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 transition"
-                  title="Supprimer ce compte"
+                  onClick={() => setPasswordTarget(u)}
+                  className="p-1.5 text-slate-400 hover:text-blue-600 rounded-lg hover:bg-blue-50 transition"
+                  title="Réinitialiser le mot de passe"
                 >
-                  <Trash2 className="w-4 h-4" />
+                  <KeyRound className="w-4 h-4" />
                 </button>
-              )}
+                {u.id !== currentUser.id && (
+                  <button
+                    onClick={() => handleDelete(u.id)}
+                    className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 transition"
+                    title="Supprimer ce compte"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
             </div>
           ))}
         </div>
@@ -202,7 +213,8 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ currentUser }) =
                 <input
                   id="newUserPasswordInput"
                   type="password"
-                  placeholder="••••••••••••"
+                  placeholder={`Au moins 10 caractères`}
+                  minLength={10}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
@@ -244,6 +256,13 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ currentUser }) =
           </div>
         </div>
       )}
+
+      <ChangePasswordModal
+        isOpen={!!passwordTarget}
+        onClose={() => setPasswordTarget(null)}
+        mode="admin"
+        targetUser={passwordTarget || undefined}
+      />
     </div>
   );
 };

@@ -1,19 +1,21 @@
-import { initializeApp, FirebaseApp } from 'firebase/app';
-import {
-  getFirestore,
-  collection,
-  getDocs,
-  doc,
-  setDoc,
-  deleteDoc,
-  Firestore
-} from 'firebase/firestore';
+// Accès à Firestore uniquement côté serveur, avec le SDK Admin.
+//
+// Avant : le SDK Web (firebase/firestore) sans authentification, ce qui
+// obligeait les règles Firestore à rester ouvertes (`allow read, write: if
+// true`) pour que l'application fonctionne — n'importe qui pouvait donc lire
+// la base avec la clé API publique.
+//
+// Maintenant : le SDK Admin, qui s'authentifie avec le compte de service
+// (Application Default Credentials). Les règles Firestore peuvent donc être
+// fermées complètement (`if false`) sans casser l'application.
+import { initializeApp, getApps, applicationDefault, App } from 'firebase-admin/app';
+import { getFirestore, Firestore } from 'firebase-admin/firestore';
 import fs from 'fs';
 import path from 'path';
 import bcrypt from 'bcryptjs';
 import { User, Cheque, Fournisseur, Budget, AuditLogItem, NotificationItem } from '../src/types';
 
-let app: FirebaseApp;
+let app: App;
 let db: Firestore;
 
 function getDb(): Firestore {
@@ -21,7 +23,12 @@ function getDb(): Firestore {
     const configPath = path.join(process.cwd(), 'firebase-applet-config.json');
     const raw = fs.readFileSync(configPath, 'utf8');
     const config = JSON.parse(raw);
-    app = initializeApp(config);
+    app = getApps().length ? getApps()[0] : initializeApp({
+      projectId: config.projectId,
+      // Sur Cloud Run : identifiants du compte de service, fournis
+      // automatiquement. En local : `gcloud auth application-default login`.
+      credential: applicationDefault()
+    });
     db = getFirestore(app, config.firestoreDatabaseId);
   }
   return db;
@@ -33,6 +40,70 @@ export async function hashPassword(password: string): Promise<string> {
 
 export async function checkPassword(password: string, hash: string): Promise<boolean> {
   return await bcrypt.compare(password, hash);
+}
+
+// Règle de mot de passe, appliquée partout où un mot de passe est défini.
+export const PASSWORD_MIN_LENGTH = 10;
+
+export function checkPasswordPolicy(password: string): string | null {
+  if (typeof password !== 'string' || password.length < PASSWORD_MIN_LENGTH) {
+    return `Le mot de passe doit contenir au moins ${PASSWORD_MIN_LENGTH} caractères.`;
+  }
+  return null;
+}
+
+// Comptes créés au tout premier démarrage, uniquement si la base est vide.
+// Aucun mot de passe n'est écrit dans le code : ils viennent des variables
+// d'environnement ADMIN_* / GERANT1_* / GERANT2_*.
+async function bootstrapUsers(): Promise<User[]> {
+  const specs: Array<{ prefix: string; role: 'admin' | 'gerant'; defaultName: string }> = [
+    { prefix: 'ADMIN', role: 'admin', defaultName: 'Administratrice' },
+    { prefix: 'GERANT1', role: 'gerant', defaultName: 'Gérant 1' },
+    { prefix: 'GERANT2', role: 'gerant', defaultName: 'Gérant 2' }
+  ];
+
+  const users: User[] = [];
+  let nextId = 1;
+  for (const spec of specs) {
+    const username = (process.env[`${spec.prefix}_USERNAME`] || '').trim();
+    const password = process.env[`${spec.prefix}_PASSWORD`] || '';
+    if (!username || !password) continue;
+    const policyError = checkPasswordPolicy(password);
+    if (policyError) {
+      throw new Error(`${spec.prefix}_PASSWORD refusé : ${policyError}`);
+    }
+    users.push({
+      id: nextId++,
+      username,
+      password: await hashPassword(password),
+      role: spec.role,
+      name: (process.env[`${spec.prefix}_NAME`] || spec.defaultName).trim(),
+      createdAt: new Date().toISOString()
+    });
+  }
+  return users;
+}
+
+// Vérifie au démarrage que le SDK Admin arrive vraiment à lire Firestore.
+// Mieux vaut un serveur qui refuse de démarrer qu'un écran vide alors que les
+// chèques existent toujours dans la base.
+export async function verifyDatabaseAccess(): Promise<void> {
+  const firestore = getDb();
+  let lastError: unknown = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await firestore.collection('users').limit(1).get();
+      return;
+    } catch (err) {
+      lastError = err;
+      if (attempt < 3) await new Promise(r => setTimeout(r, 1000 * attempt));
+    }
+  }
+  throw new Error(
+    'Impossible de lire Firestore avec le SDK Admin. Vérifiez que le compte de service ' +
+    "du serveur a le rôle 'Cloud Datastore User' (ou 'Editor') sur le projet Firebase. " +
+    `Détail : ${(lastError as Error)?.message || lastError}`
+  );
 }
 
 // In-memory fallback cache so queries are lightning fast while keeping Firestore 100% in sync
@@ -50,45 +121,27 @@ export async function initFirebaseDatabase() {
 
   try {
     // 1. Users
-    const usersSnap = await getDocs(collection(firestore, 'users'));
+    const usersSnap = await firestore.collection('users').get();
     if (usersSnap.empty) {
-      console.log('⚡ Initialisation des utilisateurs dans Firestore...');
-      const defaultUsers: User[] = [
-        {
-          id: 1,
-          username: 'gerant3',
-          password: await hashPassword('hiba1122.33'),
-          role: 'admin',
-          name: 'المديرة (Hiba)',
-          createdAt: new Date().toISOString()
-        },
-        {
-          id: 2,
-          username: 'gerant1',
-          password: await hashPassword('brahim1122.33'),
-          role: 'gerant',
-          name: 'المسير 1 (Brahim)',
-          createdAt: new Date().toISOString()
-        },
-        {
-          id: 3,
-          username: 'gerant2',
-          password: await hashPassword('anas1122.33'),
-          role: 'gerant',
-          name: 'المسير 2 (Anas)',
-          createdAt: new Date().toISOString()
-        }
-      ];
-      for (const u of defaultUsers) {
-        await setDoc(doc(firestore, 'users', String(u.id)), u);
+      console.log("⚡ Aucun compte en base : création depuis les variables d'environnement...");
+      const bootUsers = await bootstrapUsers();
+      if (bootUsers.length === 0) {
+        throw new Error(
+          "La base ne contient aucun compte et ADMIN_USERNAME / ADMIN_PASSWORD ne sont pas " +
+          'définis. Renseignez-les dans les variables d’environnement puis redémarrez ' +
+          "l'application pour créer le premier compte."
+        );
       }
-      usersCache = defaultUsers;
+      for (const u of bootUsers) {
+        await firestore.collection('users').doc(String(u.id)).set(u);
+      }
+      usersCache = bootUsers;
     } else {
       usersCache = usersSnap.docs.map(d => d.data() as User);
     }
 
     // 2. Fournisseurs
-    const fourSnap = await getDocs(collection(firestore, 'fournisseurs'));
+    const fourSnap = await firestore.collection('fournisseurs').get();
     if (fourSnap.empty) {
       console.log('⚡ Initialisation des fournisseurs dans Firestore...');
       const defaultFournisseurs: Fournisseur[] = [
@@ -98,7 +151,7 @@ export async function initFirebaseDatabase() {
         { id: 104, nom: 'Emballages du Sud', telephone: '0528889900', adresse: 'Zone Portuaire, Agadir', createdAt: new Date().toISOString() }
       ];
       for (const f of defaultFournisseurs) {
-        await setDoc(doc(firestore, 'fournisseurs', String(f.id)), f);
+        await firestore.collection('fournisseurs').doc(String(f.id)).set(f);
       }
       fournisseursCache = defaultFournisseurs;
     } else {
@@ -106,7 +159,7 @@ export async function initFirebaseDatabase() {
     }
 
     // 3. Budgets
-    const budgetSnap = await getDocs(collection(firestore, 'budgets'));
+    const budgetSnap = await firestore.collection('budgets').get();
     const now = new Date();
     const currentMonth = now.getMonth() + 1;
     const currentYear = now.getFullYear();
@@ -119,14 +172,14 @@ export async function initFirebaseDatabase() {
         maxAmount: 40000,
         spent: 0
       };
-      await setDoc(doc(firestore, 'budgets', `${currentYear}-${currentMonth}`), defaultBudget);
+      await firestore.collection('budgets').doc(`${currentYear}-${currentMonth}`).set(defaultBudget);
       budgetsCache = [defaultBudget];
     } else {
       budgetsCache = budgetSnap.docs.map(d => d.data() as Budget);
     }
 
     // 4. Cheques
-    const chequesSnap = await getDocs(collection(firestore, 'cheques'));
+    const chequesSnap = await firestore.collection('cheques').get();
     if (chequesSnap.empty) {
       console.log('⚡ Initialisation des chèques exemples dans Firestore...');
       const today = new Date().toISOString().split('T')[0];
@@ -182,7 +235,7 @@ export async function initFirebaseDatabase() {
       ];
 
       for (const c of sampleCheques) {
-        await setDoc(doc(firestore, 'cheques', String(c.id)), c);
+        await firestore.collection('cheques').doc(String(c.id)).set(c);
       }
       chequesCache = sampleCheques;
 
@@ -194,7 +247,7 @@ export async function initFirebaseDatabase() {
     }
 
     // 5. Notifications
-    const notifSnap = await getDocs(collection(firestore, 'notifications'));
+    const notifSnap = await firestore.collection('notifications').get();
     if (notifSnap.empty) {
       const initialNotif: NotificationItem = {
         id: Date.now(),
@@ -203,14 +256,14 @@ export async function initFirebaseDatabase() {
         date: new Date().toISOString(),
         urgent: false
       };
-      await setDoc(doc(firestore, 'notifications', String(initialNotif.id)), initialNotif);
+      await firestore.collection('notifications').doc(String(initialNotif.id)).set(initialNotif);
       notificationsCache = [initialNotif];
     } else {
       notificationsCache = notifSnap.docs.map(d => d.data() as NotificationItem);
     }
 
     // 6. Audit Log
-    const auditSnap = await getDocs(collection(firestore, 'auditLog'));
+    const auditSnap = await firestore.collection('auditLog').get();
     if (!auditSnap.empty) {
       auditLogCache = auditSnap.docs.map(d => d.data() as AuditLogItem);
     }
@@ -218,7 +271,11 @@ export async function initFirebaseDatabase() {
     initialized = true;
     console.log('✅ Base de données Firebase Firestore synchronisée avec succès !');
   } catch (err) {
-    console.error('Erreur initialisation Firestore:', err);
+    // Ne jamais continuer avec un cache vide : l'application afficherait
+    // 0 chèque alors que les données existent, et laisserait croire qu'elles
+    // ont disparu. On préfère un démarrage qui échoue, visible dans les logs.
+    console.error('❌ Erreur initialisation Firestore:', err);
+    throw err;
   }
 }
 
@@ -250,7 +307,7 @@ export function findUserByUsername(username: string): User | undefined {
 export async function addUserToDb(user: User): Promise<User> {
   usersCache.push(user);
   const firestore = getDb();
-  await setDoc(doc(firestore, 'users', String(user.id)), user);
+  await firestore.collection('users').doc(String(user.id)).set(user);
   return user;
 }
 
@@ -260,7 +317,7 @@ export async function updateUserInDb(id: number, updates: Partial<User>): Promis
   const updated = { ...usersCache[idx], ...updates };
   usersCache[idx] = updated;
   const firestore = getDb();
-  await setDoc(doc(firestore, 'users', String(id)), updated);
+  await firestore.collection('users').doc(String(id)).set(updated);
   return updated;
 }
 
@@ -269,7 +326,7 @@ export async function deleteUserFromDb(id: number): Promise<boolean> {
   if (idx === -1) return false;
   usersCache.splice(idx, 1);
   const firestore = getDb();
-  await deleteDoc(doc(firestore, 'users', String(id)));
+  await firestore.collection('users').doc(String(id)).delete();
   return true;
 }
 
@@ -285,7 +342,7 @@ export async function addChequeToDb(cheque: Cheque): Promise<Cheque> {
   chequesCache.push(cheque);
   recalculateBudgets();
   const firestore = getDb();
-  await setDoc(doc(firestore, 'cheques', String(cheque.id)), cheque);
+  await firestore.collection('cheques').doc(String(cheque.id)).set(cheque);
   return cheque;
 }
 
@@ -298,7 +355,7 @@ export async function updateChequeStatusInDb(id: number, statut: Cheque['statut'
   }
   recalculateBudgets();
   const firestore = getDb();
-  await setDoc(doc(firestore, 'cheques', String(id)), cheque);
+  await firestore.collection('cheques').doc(String(id)).set(cheque);
   return cheque;
 }
 
@@ -308,7 +365,7 @@ export async function deleteChequeFromDb(id: number): Promise<boolean> {
   chequesCache.splice(idx, 1);
   recalculateBudgets();
   const firestore = getDb();
-  await deleteDoc(doc(firestore, 'cheques', String(id)));
+  await firestore.collection('cheques').doc(String(id)).delete();
   return true;
 }
 
@@ -320,7 +377,7 @@ export function getAllFournisseurs(): Fournisseur[] {
 export async function addFournisseurToDb(fournisseur: Fournisseur): Promise<Fournisseur> {
   fournisseursCache.push(fournisseur);
   const firestore = getDb();
-  await setDoc(doc(firestore, 'fournisseurs', String(fournisseur.id)), fournisseur);
+  await firestore.collection('fournisseurs').doc(String(fournisseur.id)).set(fournisseur);
   return fournisseur;
 }
 
@@ -348,7 +405,7 @@ export async function updateBudgetCapInDb(month: number, year: number, maxAmount
     b.maxAmount = maxAmount;
   }
   const firestore = getDb();
-  await setDoc(doc(firestore, 'budgets', `${year}-${month}`), b);
+  await firestore.collection('budgets').doc(`${year}-${month}`).set(b);
   return getBudgetForMonth(month, year);
 }
 
@@ -369,7 +426,7 @@ export async function logAuditAction(action: string, details: string, userId: nu
   auditLogCache.push(entry);
   try {
     const firestore = getDb();
-    await setDoc(doc(firestore, 'auditLog', String(entry.id)), entry);
+    await firestore.collection('auditLog').doc(String(entry.id)).set(entry);
   } catch (err) {
     console.error('Erreur audit log Firestore:', err);
   }
@@ -391,7 +448,7 @@ export async function addNotificationToDb(type: string, message: string, urgent:
   notificationsCache.push(notif);
   try {
     const firestore = getDb();
-    await setDoc(doc(firestore, 'notifications', String(notif.id)), notif);
+    await firestore.collection('notifications').doc(String(notif.id)).set(notif);
   } catch (err) {
     console.error('Erreur notification Firestore:', err);
   }
@@ -451,7 +508,7 @@ export async function createInternalBackupFile(authorName: string): Promise<any>
 
   try {
     const firestore = getDb();
-    await setDoc(doc(firestore, 'backups', filename), backupMeta);
+    await firestore.collection('backups').doc(filename).set(backupMeta);
   } catch (err) {
     console.warn('Erreur enregistrement métadonnées backup dans Firestore:', err);
   }
@@ -505,7 +562,7 @@ export async function deleteInternalBackupFile(filename: string): Promise<boolea
   }
   try {
     const firestore = getDb();
-    await deleteDoc(doc(firestore, 'backups', safeFilename));
+    await firestore.collection('backups').doc(safeFilename).delete();
   } catch (e) {}
   return true;
 }
@@ -522,20 +579,20 @@ export async function restoreFromBackupData(backup: any, mode: 'replace' | 'merg
     // 1. Fournisseurs
     fournisseursCache = [...newFournisseurs];
     for (const f of fournisseursCache) {
-      await setDoc(doc(firestore, 'fournisseurs', String(f.id)), f);
+      await firestore.collection('fournisseurs').doc(String(f.id)).set(f);
     }
 
     // 2. Cheques
     chequesCache = [...newCheques];
     for (const c of chequesCache) {
-      await setDoc(doc(firestore, 'cheques', String(c.id)), c);
+      await firestore.collection('cheques').doc(String(c.id)).set(c);
     }
 
     // 3. Budgets
     if (newBudgets.length > 0) {
       budgetsCache = [...newBudgets];
       for (const b of budgetsCache) {
-        await setDoc(doc(firestore, 'budgets', `${b.year}-${b.month}`), b);
+        await firestore.collection('budgets').doc(`${b.year}-${b.month}`).set(b);
       }
     }
   } else {
@@ -544,7 +601,7 @@ export async function restoreFromBackupData(backup: any, mode: 'replace' | 'merg
       const exists = fournisseursCache.find(x => x.id === f.id || x.nom.toLowerCase() === f.nom.toLowerCase());
       if (!exists) {
         fournisseursCache.push(f);
-        await setDoc(doc(firestore, 'fournisseurs', String(f.id)), f);
+        await firestore.collection('fournisseurs').doc(String(f.id)).set(f);
       }
     }
 
@@ -552,7 +609,7 @@ export async function restoreFromBackupData(backup: any, mode: 'replace' | 'merg
       const exists = chequesCache.find(x => x.id === c.id || x.numero === c.numero);
       if (!exists) {
         chequesCache.push(c);
-        await setDoc(doc(firestore, 'cheques', String(c.id)), c);
+        await firestore.collection('cheques').doc(String(c.id)).set(c);
       }
     }
   }
@@ -611,7 +668,7 @@ export async function bulkImportCheques(
             createdAt: new Date().toISOString()
           };
           fournisseursCache.push(match);
-          await setDoc(doc(firestore, 'fournisseurs', String(match.id)), match);
+          await firestore.collection('fournisseurs').doc(String(match.id)).set(match);
         }
         fId = match.id;
       } else {
@@ -668,7 +725,7 @@ export async function bulkImportCheques(
       };
 
       chequesCache.push(newCheque);
-      await setDoc(doc(firestore, 'cheques', String(newCheque.id)), newCheque);
+      await firestore.collection('cheques').doc(String(newCheque.id)).set(newCheque);
       imported++;
     } catch (err: any) {
       errors.push(`Ligne ${idx + 1}: ${err.message || 'Erreur imprévue'}`);
@@ -703,7 +760,7 @@ export async function bulkImportFournisseurs(items: any[]): Promise<{ success: b
         // Update details if missing
         if (!existing.telephone && raw.telephone) existing.telephone = String(raw.telephone);
         if (!existing.adresse && raw.adresse) existing.adresse = String(raw.adresse);
-        await setDoc(doc(firestore, 'fournisseurs', String(existing.id)), existing);
+        await firestore.collection('fournisseurs').doc(String(existing.id)).set(existing);
         imported++;
         continue;
       }
@@ -717,7 +774,7 @@ export async function bulkImportFournisseurs(items: any[]): Promise<{ success: b
       };
 
       fournisseursCache.push(newF);
-      await setDoc(doc(firestore, 'fournisseurs', String(newF.id)), newF);
+      await firestore.collection('fournisseurs').doc(String(newF.id)).set(newF);
       imported++;
     } catch (err: any) {
       errors.push(`Ligne ${idx + 1}: ${err.message}`);
